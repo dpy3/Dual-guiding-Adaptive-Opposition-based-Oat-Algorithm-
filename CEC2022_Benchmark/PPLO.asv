@@ -1,0 +1,147 @@
+function [Best_score, Best_pos, Convergence_curve] = PPLO_RIME(pop, T, lb, ub, dim, fobj)
+    % 参数初始化
+    groups = 6; 
+    Np = pop / groups;
+    Lb = lb * ones(1, dim);
+    Ub = ub * ones(1, dim);
+    W = 5; % 软霜参数
+
+    % 初始化子群
+    for g = 1:groups
+        group(g).pos = Lb + (Ub - Lb) .* rand(Np, dim);
+        group(g).vel = zeros(Np, dim);
+        group(g).fitness = inf(Np, 1);
+        group(g).pBest = group(g).pos;
+        group(g).pBestScore = inf(Np, 1);
+        group(g).gBestScore = inf;
+        group(g).gBest = zeros(1, dim);
+    end
+
+    % 全局最优解初始化
+    Destination_fitness = inf;
+    Destination_position = zeros(1, dim);
+    Convergence_curve = zeros(1, T);
+
+    % 主循环
+    for t = 1:T
+        % 动态参数：探索强度 E 随迭代增加而减小
+        E = sqrt(t/T);
+        RimeFactor = (rand-0.5)*2 * cos(pi*t/(T/10)) * (1 - round(t*W/T)/W);
+        
+        % 每10次迭代进行子群间信息交流与精英重初始化，促使早期收敛
+        if mod(t,10)==0
+            % 涡流效应：子群间进行交叉扰动
+            for g = 1:groups
+                sg = mod(g+3, groups) + 1;
+                cross_pos = 0.5*(group(g).gBest + group(sg).gBest) + 0.05*randn*(Ub-Lb);
+                cross_fit = fobj(cross_pos);
+                if cross_fit < Destination_fitness
+                    Destination_fitness = cross_fit;
+                    Destination_position = cross_pos;
+                end
+            end
+            % 精英重初始化：对于适应度较差的粒子进行重置
+            for g = 1:groups
+                for i = 1:Np
+                    if group(g).fitness(i) > 1.5 * group(g).pBestScore(i)
+                        group(g).pos(i,:) = Lb + (Ub - Lb) .* rand(1, dim);
+                        group(g).vel(i,:) = zeros(1, dim);
+                    end
+                end
+            end
+        end
+        
+        % 遍历每个子群中的每个粒子
+        for g = 1:groups
+            for i = 1:Np
+                % 软霜扰动：以一定概率对位置进行轻微随机扰动
+                if rand() < (0.5 * E)
+                    group(g).pos(i,:) = Destination_position + RimeFactor .* (Ub - Lb) .* rand(1, dim);
+                end
+                
+                % 三阶段速度更新
+                if t < T/3
+                    % 阶段1：全局探索阶段（早期快速收敛）
+                    levy_step = levy(1, dim, 1.5);
+                    group(g).vel(i,:) = 0.8 * group(g).vel(i,:) + ...
+                        3.0 * rand * (Destination_position - group(g).pos(i,:)) + ...
+                        0.3 * levy_step;
+                elseif t < 2*T/3
+                    % 阶段2：局部开发阶段（利用个体历史与子群最优细化搜索）
+                    group(g).vel(i,:) = 0.5 * group(g).vel(i,:) + ...
+                        1.5 * rand * (group(g).pBest(i,:) - group(g).pos(i,:)) + ...
+                        1.5 * rand * (group(g).gBest - group(g).pos(i,:)) + ...
+                        0.1 * randn * (Ub - Lb);
+                else
+                    % 阶段3：精细搜索阶段（向全局最优精细靠拢，并采用碰撞策略）
+                    group(g).vel(i,:) = 0.3 * group(g).vel(i,:) + ...
+                        1.2 * rand * (Destination_position - group(g).pos(i,:)) + ...
+                        0.05 * randn * (Ub - Lb);
+                    % 粒子碰撞策略：当前位置与全局最优取平均
+                    group(g).pos(i,:) = 0.5 * (group(g).pos(i,:) + Destination_position);
+                end
+                
+                % 位置更新
+                group(g).pos(i,:) = group(g).pos(i,:) + group(g).vel(i,:);
+                
+                % 硬霜穿刺机制：当个体历史较差时，向全局最优靠拢
+                if max(group(g).pBestScore) > 0 && rand() < normr(group(g).pBestScore(i) / max(group(g).pBestScore))
+                    group(g).pos(i,:) = 0.5 * (group(g).pos(i,:) + Destination_position);
+                end
+                
+                % 边界处理
+                group(g).pos(i,:) = max(min(group(g).pos(i,:), Ub), Lb);
+                
+                % 适应度计算
+                group(g).fitness(i) = fobj(group(g).pos(i,:));
+                
+                % 贪婪选择更新：更新个体历史最优
+                if group(g).fitness(i) < group(g).pBestScore(i)
+                    group(g).pBest(i,:) = group(g).pos(i,:);
+                    group(g).pBestScore(i) = group(g).fitness(i);
+                end
+            end
+            
+            % 更新子群最佳
+            [min_fit, idx] = min(group(g).pBestScore);
+            if min_fit < group(g).gBestScore
+                group(g).gBestScore = min_fit;
+                group(g).gBest = group(g).pBest(idx,:);
+            end
+        end
+
+        % 全局最优更新：遍历所有子群
+        for g = 1:groups
+            if group(g).gBestScore < Destination_fitness
+                Destination_fitness = group(g).gBestScore;
+                Destination_position = group(g).gBest;
+            end
+        end
+
+        Convergence_curve(t) = Destination_fitness;
+    end
+
+    Best_score = Destination_fitness;
+    Best_pos = Destination_position;
+end
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% Levy 飞行函数
+function [z] = levy(n, m, beta)
+    num = gamma(1+beta) * sin(pi*beta/2);
+    den = gamma((1+beta)/2) * beta * 2^((beta-1)/2);
+    sigma_u = (num/den)^(1/beta);
+    u = randn(n, m) * sigma_u;
+    v = randn(n, m);
+    z = u ./ abs(v).^(1/beta);
+end
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% 归一化函数，确保返回值不超过1
+function r = normr(x)
+    if isnan(x) || isinf(x)
+        r = 0;
+    else
+        r = min(1, x);
+    end
+end
